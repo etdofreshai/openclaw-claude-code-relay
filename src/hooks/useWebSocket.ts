@@ -8,7 +8,6 @@ export function useWebSocket(onMessage: (msg: WsMessage) => void) {
 
   const connect = useCallback(() => {
     const base = import.meta.env.BASE_URL.replace(/\/$/, '')
-    // Convert http/https to ws/wss
     const wsBase = window.location.origin.replace(/^http/, 'ws')
     const wsUrl = `${wsBase}${base}/ws`
 
@@ -24,6 +23,8 @@ export function useWebSocket(onMessage: (msg: WsMessage) => void) {
       }
     }
 
+    ws.onerror = () => {} // suppress console noise during reconnect
+
     ws.onclose = () => {
       // Reconnect after 2s
       setTimeout(connect, 2000)
@@ -31,7 +32,21 @@ export function useWebSocket(onMessage: (msg: WsMessage) => void) {
   }, [])
 
   useEffect(() => {
-    connect()
+    // Wait for backend to be ready before first WS connection
+    // to avoid proxy errors during Express startup
+    const checkBackend = async () => {
+      const base = import.meta.env.BASE_URL.replace(/\/$/, '')
+      for (let i = 0; i < 10; i++) {
+        try {
+          const res = await fetch(`${base}/api/sessions`)
+          if (res.ok) { connect(); return }
+        } catch { /* backend not ready yet */ }
+        await new Promise((r) => setTimeout(r, 500))
+      }
+      // Fall back to connecting anyway after 5s
+      connect()
+    }
+    checkBackend()
     return () => {
       wsRef.current?.close()
     }

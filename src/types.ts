@@ -35,6 +35,8 @@ export interface RelayConfig {
   enabled: boolean
   openclawGatewayUrl: string
   openclawSessionKey: string
+  openclawGatewayToken: string
+  httpBasicAuth: string // username:password for nginx basic auth
   webhookSecret: string
 }
 

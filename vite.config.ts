@@ -38,6 +38,9 @@ export default defineConfig({
         target: `ws://localhost:${backendPort}`,
         ws: true,
         changeOrigin: true,
+        configure: (proxy) => {
+          proxy.on('error', () => {}) // suppress noisy ECONNABORTED on WS reconnect
+        },
       },
       '^/proxy/\\d+/api': {
         target: `http://localhost:${backendPort}`,
@@ -49,6 +52,9 @@ export default defineConfig({
         ws: true,
         changeOrigin: true,
         rewrite: (path: string) => path.replace(/^\/proxy\/\d+/, ''),
+        configure: (proxy) => {
+          proxy.on('error', () => {})
+        },
       },
     },
   },

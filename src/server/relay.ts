@@ -4,6 +4,8 @@ let config: RelayConfig = {
   enabled: false,
   openclawGatewayUrl: process.env.OPENCLAW_GATEWAY_URL || '',
   openclawSessionKey: process.env.OPENCLAW_SESSION_KEY || '',
+  openclawGatewayToken: process.env.OPENCLAW_GATEWAY_TOKEN || '',
+  httpBasicAuth: process.env.OPENCLAW_HTTP_BASIC_AUTH || '',
   webhookSecret: process.env.RELAY_WEBHOOK_SECRET || '',
 }
 
@@ -21,37 +23,53 @@ export async function sendRelayEvent(
   message: string,
   recentEvents: AgentEvent[]
 ): Promise<void> {
-  if (!config.enabled || !config.openclawGatewayUrl || !config.openclawSessionKey) return
+  if (!config.enabled) {
+    console.log('[relay] Skipped: relay not enabled')
+    return
+  }
+  if (!config.openclawGatewayUrl) {
+    console.log('[relay] Skipped: no gateway URL configured')
+    return
+  }
+  if (!config.openclawSessionKey) {
+    console.log('[relay] Skipped: no session key configured')
+    return
+  }
 
-  // Build context from last few events
-  const contextEvents = recentEvents.slice(-10)
-  const context = contextEvents
-    .map((e) => {
-      if (e.type === 'text') return e.text || ''
-      if (e.type === 'tool_call') return `[calling ${e.toolName}]`
-      if (e.type === 'tool_result') return `[${e.toolName} result: ${(e.toolResult || '').slice(0, 200)}]`
-      return ''
-    })
-    .filter(Boolean)
-    .join('\n')
-    .slice(-500)
-
-  const body = {
-    sessionId,
-    event: eventType,
-    message,
-    context,
+  const relayMessage = buildRelayMessage(sessionId, eventType, message)
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (config.httpBasicAuth) {
+    headers['Authorization'] = `Basic ${Buffer.from(config.httpBasicAuth).toString('base64')}`
+  }
+  if (config.openclawGatewayToken) {
+    headers['x-openclaw-token'] = config.openclawGatewayToken
   }
 
   try {
-    const url = `${config.openclawGatewayUrl}/api/sessions/${encodeURIComponent(config.openclawSessionKey)}/messages`
-    await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        message: buildRelayMessage(sessionId, eventType, message),
-      }),
-    })
+    let url: string
+    let body: string
+
+    if (eventType === 'waiting_for_input') {
+      // Use /hooks/agent for messages that need a reply back
+      url = `${config.openclawGatewayUrl}/hooks/agent`
+      body = JSON.stringify({
+        message: relayMessage,
+        sessionKey: config.openclawSessionKey,
+        deliver: true,
+      })
+    } else {
+      // Use /hooks/wake for fire-and-forget notifications (complete, error)
+      url = `${config.openclawGatewayUrl}/hooks/wake`
+      body = JSON.stringify({
+        text: relayMessage,
+        mode: 'now',
+      })
+    }
+
+    console.log(`[relay] Sending ${eventType} to ${url}`)
+    const res = await fetch(url, { method: 'POST', headers, body })
+    const resText = await res.text()
+    console.log(`[relay] Response ${res.status}: ${resText}`)
   } catch (err) {
     console.error('[relay] Failed to send to OpenClaw:', err)
   }

@@ -36,6 +36,7 @@ function reducer(state: AppState, action: AppAction): AppState {
     case 'ADD_EVENT': {
       const sessions = state.sessions.map((s) => {
         if (s.id !== action.sessionId) return s
+        if (s.events.some((e) => e.id === action.event.id)) return s
         return { ...s, events: [...s.events, action.event] }
       })
       return { ...state, sessions }
@@ -57,7 +58,7 @@ function reducer(state: AppState, action: AppAction): AppState {
 const initialState: AppState = {
   sessions: [],
   activeSessionId: null,
-  relayConfig: { enabled: false, openclawGatewayUrl: '', openclawSessionKey: '', webhookSecret: '' },
+  relayConfig: { enabled: false, openclawGatewayUrl: '', openclawSessionKey: '', openclawGatewayToken: '', httpBasicAuth: '', webhookSecret: '' },
   showRelayConfig: false,
 }
 
@@ -87,7 +88,117 @@ async function apiDelete(path: string) {
   return res.json()
 }
 
+// --- API helpers (GET) ---
+async function apiGet(path: string) {
+  const res = await fetch(`${base()}${path}`)
+  return res.json()
+}
+
 // --- Components ---
+
+interface BrowseEntry { name: string; type: 'file' | 'dir' }
+
+function DirectoryBrowser({
+  initialPath,
+  onSelect,
+  onClose,
+}: {
+  initialPath: string
+  onSelect: (path: string) => void
+  onClose: () => void
+}) {
+  const [currentPath, setCurrentPath] = useState(initialPath || '')
+  const [entries, setEntries] = useState<BrowseEntry[]>([])
+  const [parentPath, setParentPath] = useState<string | null>(null)
+  const [error, setError] = useState('')
+  const [loading, setLoading] = useState(false)
+
+  const loadDir = useCallback(async (path?: string) => {
+    setLoading(true)
+    setError('')
+    try {
+      const query = path ? `?path=${encodeURIComponent(path)}` : ''
+      const data = await apiGet(`/api/browse${query}`)
+      if (data.error) {
+        setError(data.error)
+      } else {
+        setCurrentPath(data.path)
+        setParentPath(data.parent)
+        setEntries(data.entries)
+      }
+    } catch {
+      setError('Failed to load directory')
+    }
+    setLoading(false)
+  }, [])
+
+  useEffect(() => { loadDir(initialPath || undefined) }, [])
+
+  const pathSegments = currentPath.split(/[\\/]/).filter(Boolean)
+
+  return (
+    <div className="modal-overlay" onClick={onClose}>
+      <div className="modal-content dir-browser" onClick={(e) => e.stopPropagation()}>
+        <div className="dir-browser-header">
+          <h2>Select Directory</h2>
+          <button className="btn-icon" onClick={onClose}>✕</button>
+        </div>
+
+        {/* Breadcrumb */}
+        <div className="dir-breadcrumb">
+          {currentPath.startsWith('/') && (
+            <span className="breadcrumb-seg" onClick={() => loadDir('/')}>
+              /
+            </span>
+          )}
+          {pathSegments.map((seg, i) => {
+            const partial = currentPath.startsWith('/')
+              ? '/' + pathSegments.slice(0, i + 1).join('/')
+              : pathSegments.slice(0, i + 1).join('\\')
+            return (
+              <span key={i}>
+                <span className="breadcrumb-sep">/</span>
+                <span className="breadcrumb-seg" onClick={() => loadDir(partial)}>
+                  {seg}
+                </span>
+              </span>
+            )
+          })}
+        </div>
+
+        {error && <div className="dir-error">{error}</div>}
+
+        {/* Entry list */}
+        <div className="dir-entries">
+          {loading && <div className="dir-loading">Loading...</div>}
+          {!loading && parentPath && (
+            <div className="dir-entry dir-entry-dir" onClick={() => loadDir(parentPath)}>
+              📂 ..
+            </div>
+          )}
+          {!loading && entries
+            .filter((e) => e.type === 'dir')
+            .map((e) => (
+              <div key={e.name} className="dir-entry dir-entry-dir" onClick={() => {
+                const sep = currentPath.includes('\\') ? '\\' : '/'
+                loadDir(currentPath + sep + e.name)
+              }}>
+                📁 {e.name}
+              </div>
+            ))}
+        </div>
+
+        {/* Footer */}
+        <div className="dir-browser-footer">
+          <div className="dir-current-path">{currentPath}</div>
+          <button className="btn-primary" onClick={() => onSelect(currentPath)}>
+            Select
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
 
 function StatusBadge({ status }: { status: AgentSession['status'] }) {
   return <span className={`status-badge status-${status}`}>{status}</span>
@@ -144,9 +255,10 @@ function EventBlock({ event }: { event: AgentEvent }) {
 export default function App() {
   const [state, dispatch] = useReducer(reducer, initialState)
   const [taskInput, setTaskInput] = useState('')
-  const [workdirInput, setWorkdirInput] = useState('')
+  const [workdirInput, setWorkdirInput] = useState(() => localStorage.getItem('lastWorkdir') || '')
   const [userInput, setUserInput] = useState('')
   const [relayDraft, setRelayDraft] = useState<RelayConfig | null>(null)
+  const [showBrowser, setShowBrowser] = useState(false)
   const streamRef = useRef<HTMLDivElement>(null)
 
   const activeSession = state.sessions.find((s) => s.id === state.activeSessionId) || null
@@ -182,9 +294,11 @@ export default function App() {
   // Start session
   const startSession = async () => {
     if (!taskInput.trim()) return
+    const wd = workdirInput.trim()
+    if (wd) localStorage.setItem('lastWorkdir', wd)
     const session = await apiPost('/api/sessions', {
       task: taskInput.trim(),
-      workdir: workdirInput.trim() || undefined,
+      workdir: wd || undefined,
     })
     dispatch({ type: 'UPDATE_SESSION', session })
     dispatch({ type: 'SET_ACTIVE', id: session.id })
@@ -283,6 +397,20 @@ export default function App() {
               onChange={(e) => setRelayDraft({ ...relayDraft, openclawSessionKey: e.target.value })}
               placeholder="agent:main:..."
             />
+            <label>Gateway Token</label>
+            <input
+              type="password"
+              value={relayDraft.openclawGatewayToken}
+              onChange={(e) => setRelayDraft({ ...relayDraft, openclawGatewayToken: e.target.value })}
+              placeholder="OpenClaw hooks token"
+            />
+            <label>HTTP Basic Auth</label>
+            <input
+              type="password"
+              value={relayDraft.httpBasicAuth}
+              onChange={(e) => setRelayDraft({ ...relayDraft, httpBasicAuth: e.target.value })}
+              placeholder="username:password"
+            />
             <label>Webhook Secret</label>
             <input
               type="password"
@@ -322,22 +450,33 @@ export default function App() {
             }}
           />
           <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-            <input
-              style={{
-                background: 'var(--surface0)',
-                border: '1px solid var(--surface1)',
-                borderRadius: '6px',
-                color: 'var(--text)',
-                fontFamily: 'inherit',
-                fontSize: '12px',
-                padding: '6px 8px',
-                outline: 'none',
-                width: '160px',
-              }}
-              value={workdirInput}
-              onChange={(e) => setWorkdirInput(e.target.value)}
-              placeholder="workdir (optional)"
-            />
+            <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
+              <input
+                style={{
+                  background: 'var(--surface0)',
+                  border: '1px solid var(--surface1)',
+                  borderRadius: '6px',
+                  color: 'var(--text)',
+                  fontFamily: 'inherit',
+                  fontSize: '12px',
+                  padding: '6px 8px',
+                  outline: 'none',
+                  flex: 1,
+                  minWidth: 0,
+                }}
+                value={workdirInput}
+                onChange={(e) => setWorkdirInput(e.target.value)}
+                placeholder="workdir (optional)"
+              />
+              <button
+                className="btn-icon"
+                title="Browse directories"
+                onClick={() => setShowBrowser(true)}
+                style={{ fontSize: '14px', padding: '4px 6px' }}
+              >
+                📁
+              </button>
+            </div>
             <button className="btn-primary" onClick={startSession} disabled={!taskInput.trim()}>
               ▶ Run
             </button>
@@ -373,6 +512,19 @@ export default function App() {
           </button>
         </div>
       </div>
+
+      {/* Directory browser modal */}
+      {showBrowser && (
+        <DirectoryBrowser
+          initialPath={workdirInput || localStorage.getItem('lastWorkdir') || ''}
+          onSelect={(path) => {
+            setWorkdirInput(path)
+            localStorage.setItem('lastWorkdir', path)
+            setShowBrowser(false)
+          }}
+          onClose={() => setShowBrowser(false)}
+        />
+      )}
     </div>
   )
 }

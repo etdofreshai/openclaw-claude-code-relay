@@ -2,6 +2,9 @@ import 'dotenv/config'
 import express from 'express'
 import { WebSocketServer, WebSocket } from 'ws'
 import { createServer } from 'http'
+import { readdirSync } from 'fs'
+import { resolve, dirname, sep } from 'path'
+import { homedir } from 'os'
 import {
   getSessions,
   getSession,
@@ -91,6 +94,33 @@ app.delete('/api/sessions/:id', (req, res) => {
   const session = getSession(req.params.id)
   if (session) broadcast({ type: 'session_update', session })
   res.json({ ok: true })
+})
+
+// Browse directories
+app.get('/api/browse', (req, res) => {
+  try {
+    const rawPath = (req.query.path as string) || homedir()
+    const absPath = resolve(rawPath.replace(/^~/, homedir()))
+    const entries = readdirSync(absPath, { withFileTypes: true })
+      .filter((e) => {
+        try { return e.isDirectory() || e.isFile() } catch { return false }
+      })
+      .map((e) => ({ name: e.name, type: e.isDirectory() ? 'dir' as const : 'file' as const }))
+      .sort((a, b) => {
+        if (a.type !== b.type) return a.type === 'dir' ? -1 : 1
+        return a.name.localeCompare(b.name)
+      })
+
+    const parent = dirname(absPath)
+    res.json({
+      path: absPath,
+      parent: parent !== absPath ? parent : null,
+      entries,
+    })
+  } catch (err: unknown) {
+    const error = err as Error
+    res.status(400).json({ error: error.message })
+  }
 })
 
 // Get relay config
