@@ -1,131 +1,8 @@
-import Anthropic from '@anthropic-ai/sdk'
-import { execSync, exec } from 'child_process'
-import { readFileSync, writeFileSync, readdirSync, statSync } from 'fs'
-import { join, resolve } from 'path'
+import { query } from '@anthropic-ai/claude-agent-sdk'
 import { nanoid } from './utils.js'
 import type { AgentEvent, AgentEventType } from '../types.js'
 
-const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY })
-
 export type EventCallback = (event: AgentEvent) => void
-
-// Tool definitions
-const tools: Anthropic.Tool[] = [
-  {
-    name: 'bash',
-    description: 'Execute a bash command and return its output',
-    input_schema: {
-      type: 'object' as const,
-      properties: {
-        command: { type: 'string', description: 'The bash command to run' },
-        timeout_ms: { type: 'number', description: 'Timeout in milliseconds (default 30000)' },
-      },
-      required: ['command'],
-    },
-  },
-  {
-    name: 'read_file',
-    description: 'Read the contents of a file',
-    input_schema: {
-      type: 'object' as const,
-      properties: {
-        path: { type: 'string', description: 'File path (relative to workdir or absolute)' },
-      },
-      required: ['path'],
-    },
-  },
-  {
-    name: 'write_file',
-    description: 'Write content to a file (creates or overwrites)',
-    input_schema: {
-      type: 'object' as const,
-      properties: {
-        path: { type: 'string', description: 'File path (relative to workdir or absolute)' },
-        content: { type: 'string', description: 'Content to write' },
-      },
-      required: ['path', 'content'],
-    },
-  },
-  {
-    name: 'list_files',
-    description: 'List files in a directory',
-    input_schema: {
-      type: 'object' as const,
-      properties: {
-        path: { type: 'string', description: 'Directory path (relative to workdir or absolute)' },
-      },
-      required: ['path'],
-    },
-  },
-  {
-    name: 'ask_user',
-    description: 'Ask the user a question when you need clarification or input to proceed',
-    input_schema: {
-      type: 'object' as const,
-      properties: {
-        question: { type: 'string', description: 'The question to ask the user' },
-        options: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Optional list of choices for the user',
-        },
-      },
-      required: ['question'],
-    },
-  },
-]
-
-function executeTool(
-  toolName: string,
-  toolInput: Record<string, unknown>,
-  workdir: string
-): string {
-  try {
-    if (toolName === 'bash') {
-      const command = toolInput.command as string
-      const timeout = (toolInput.timeout_ms as number) || 30000
-      const output = execSync(command, {
-        cwd: workdir,
-        timeout,
-        encoding: 'utf8',
-        maxBuffer: 1024 * 1024 * 10,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      })
-      return output || '(no output)'
-    }
-
-    if (toolName === 'read_file') {
-      const filePath = toolInput.path as string
-      const absPath = filePath.startsWith('/') ? filePath : join(workdir, filePath)
-      return readFileSync(absPath, 'utf8')
-    }
-
-    if (toolName === 'write_file') {
-      const filePath = toolInput.path as string
-      const content = toolInput.content as string
-      const absPath = filePath.startsWith('/') ? filePath : join(workdir, filePath)
-      writeFileSync(absPath, content, 'utf8')
-      return `Wrote ${content.length} bytes to ${absPath}`
-    }
-
-    if (toolName === 'list_files') {
-      const dirPath = toolInput.path as string
-      const absPath = dirPath.startsWith('/') ? dirPath : join(workdir, dirPath)
-      const entries = readdirSync(absPath, { withFileTypes: true })
-      return entries
-        .map((e) => `${e.isDirectory() ? 'd' : 'f'} ${e.name}`)
-        .join('\n')
-    }
-
-    return `Unknown tool: ${toolName}`
-  } catch (err: unknown) {
-    const error = err as { message?: string; stdout?: string; stderr?: string; status?: number }
-    let msg = error.message || String(err)
-    if (error.stdout) msg += `\nstdout: ${error.stdout}`
-    if (error.stderr) msg += `\nstderr: ${error.stderr}`
-    return `Error: ${msg}`
-  }
-}
 
 export interface RunnerHandle {
   abort: () => void
@@ -138,7 +15,7 @@ export function runAgent(
   onEvent: EventCallback,
   onDone: (success: boolean) => void
 ): RunnerHandle {
-  let aborted = false
+  const controller = new AbortController()
   let resolveInput: ((val: string) => void) | null = null
 
   function emit(type: AgentEventType, data: Partial<AgentEvent> = {}): AgentEvent {
@@ -153,7 +30,7 @@ export function runAgent(
   }
 
   const handle: RunnerHandle = {
-    abort: () => { aborted = true },
+    abort: () => controller.abort(),
     sendInput: (input: string) => {
       if (resolveInput) {
         resolveInput(input)
@@ -162,139 +39,133 @@ export function runAgent(
     },
   }
 
-  // Run the agentic loop asynchronously
+  // Run the agent loop asynchronously
   ;(async () => {
-    const messages: Anthropic.MessageParam[] = [
-      { role: 'user', content: task },
-    ]
-
     emit('status', { text: `Starting agent in ${workdir}` })
 
     try {
-      while (!aborted) {
-        // Call Claude with streaming
-        let fullText = ''
-        let fullThinking = ''
-        const toolCalls: Array<{ id: string; name: string; inputJson: string }> = []
-        let currentToolCall: { id: string; name: string; inputJson: string } | null = null
+      const model = process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-5'
 
-        const model = process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-5'
-        const useThinking = process.env.ANTHROPIC_THINKING === 'true'
-        const stream = await client.messages.stream({
+      for await (const message of query({
+        prompt: task,
+        options: {
           model,
-          max_tokens: 8096,
-          ...(useThinking ? { thinking: { type: 'enabled' as const, budget_tokens: 2000 } } : {}),
-          tools,
-          messages,
-        })
+          cwd: workdir,
+          allowedTools: [
+            'Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep',
+            'AskUserQuestion',
+          ],
+          permissionMode: 'bypassPermissions',
+          allowDangerouslySkipPermissions: true,
+          includePartialMessages: true,
+          abortController: controller,
+          maxTurns: 50,
+          canUseTool: async (toolName: string, input: any) => {
+            if (toolName === 'AskUserQuestion') {
+              const questions = input.questions || []
+              const questionText = questions.length > 0
+                ? questions.map((q: any) => q.question).join('\n')
+                : 'Agent needs your input'
 
-        for await (const event of stream) {
-          if (aborted) break
+              emit('waiting_for_input', { text: questionText, toolInput: input })
 
-          if (event.type === 'content_block_start') {
-            const block = event.content_block
-            if (block.type === 'thinking') {
-              fullThinking = ''
-            } else if (block.type === 'tool_use') {
-              currentToolCall = { id: block.id, name: block.name, inputJson: '' }
+              const userAnswer = await new Promise<string>((resolve) => {
+                resolveInput = resolve
+              })
+
+              const answers: Record<string, string> = {}
+              for (const q of questions) {
+                answers[q.question] = userAnswer
+              }
+
+              return {
+                behavior: 'allow' as const,
+                updatedInput: { questions, answers },
+              }
             }
-          } else if (event.type === 'content_block_delta') {
-            const delta = event.delta
-            if (delta.type === 'thinking_delta') {
-              fullThinking += delta.thinking
-              emit('thinking', { text: delta.thinking })
-            } else if (delta.type === 'text_delta') {
-              fullText += delta.text
-              emit('text', { text: delta.text })
-            } else if (delta.type === 'input_json_delta' && currentToolCall) {
-              currentToolCall.inputJson += delta.partial_json
-            }
-          } else if (event.type === 'content_block_stop') {
-            if (currentToolCall) {
-              toolCalls.push(currentToolCall)
-              currentToolCall = null
+
+            return { behavior: 'allow' as const, updatedInput: input }
+          },
+          hooks: {
+            PostToolUse: [{
+              hooks: [async (hookInput: any) => {
+                if (hookInput.hook_event_name === 'PostToolUse') {
+                  const toolName = hookInput.tool_name || 'unknown'
+                  const toolResponse = hookInput.tool_response
+                  const resultText = typeof toolResponse === 'string'
+                    ? toolResponse
+                    : JSON.stringify(toolResponse)
+
+                  emit('tool_result', {
+                    toolName,
+                    toolResult: resultText?.slice(0, 2000) || '(no output)',
+                    isError: false,
+                  })
+                }
+                return {}
+              }],
+            }],
+          },
+        },
+      })) {
+        if (controller.signal.aborted) break
+
+        if (message.type === 'system' && 'subtype' in message && message.subtype === 'init') {
+          const initMsg = message as any
+          emit('status', {
+            text: `Session ${initMsg.session_id} initialized (model: ${initMsg.model})`,
+          })
+        }
+
+        if (message.type === 'stream_event') {
+          const evt = (message as any).event
+          if (!evt) continue
+
+          if (evt.type === 'content_block_start' && evt.content_block?.type === 'tool_use') {
+            emit('tool_call', { toolName: evt.content_block.name })
+          }
+
+          if (evt.type === 'content_block_delta') {
+            if (evt.delta?.type === 'text_delta') {
+              emit('text', { text: evt.delta.text })
+            } else if (evt.delta?.type === 'thinking_delta') {
+              emit('thinking', { text: evt.delta.thinking })
             }
           }
         }
 
-        const finalMessage = await stream.finalMessage()
-        if (aborted) break
-
-        // Add assistant message to history
-        messages.push({ role: 'assistant', content: finalMessage.content })
-
-        // Check stop reason
-        if (finalMessage.stop_reason === 'end_turn') {
-          emit('complete', { text: fullText || 'Task complete.' })
-          onDone(true)
-          return
-        }
-
-        if (finalMessage.stop_reason !== 'tool_use') {
-          emit('complete', { text: `Stopped: ${finalMessage.stop_reason}` })
-          onDone(true)
-          return
-        }
-
-        // Process tool calls
-        const toolResults: Anthropic.ToolResultBlockParam[] = []
-
-        for (const tc of toolCalls) {
-          if (aborted) break
-
-          let parsedInput: Record<string, unknown> = {}
-          try {
-            parsedInput = JSON.parse(tc.inputJson || '{}')
-          } catch {
-            parsedInput = {}
-          }
-
-          emit('tool_call', { toolName: tc.name, toolInput: parsedInput })
-
-          let result: string
-          if (tc.name === 'ask_user') {
-            // Pause and wait for user input
-            emit('waiting_for_input', {
-              text: parsedInput.question as string,
-              toolInput: parsedInput,
-            })
-
-            // Wait for user reply
-            result = await new Promise<string>((resolve) => {
-              resolveInput = resolve
-            })
-
-            if (aborted) break
+        if (message.type === 'result') {
+          const result = message as any
+          if (result.subtype === 'success') {
+            emit('complete', { text: result.result || 'Task complete.' })
+            onDone(true)
           } else {
-            result = executeTool(tc.name, parsedInput, workdir)
+            const errors = result.errors || []
+            emit('error', {
+              text: errors.length > 0
+                ? errors.join('; ')
+                : `Agent stopped: ${result.subtype}`,
+            })
+            onDone(false)
           }
-
-          emit('tool_result', {
-            toolName: tc.name,
-            toolResult: result,
-            isError: result.startsWith('Error:'),
-          })
-
-          toolResults.push({
-            type: 'tool_result',
-            tool_use_id: tc.id,
-            content: result,
-          })
+          return
         }
-
-        if (aborted) break
-
-        messages.push({ role: 'user', content: toolResults })
       }
 
-      if (aborted) {
+      // If we exited the loop without a result (abort)
+      if (controller.signal.aborted) {
         emit('status', { text: 'Session stopped.' })
         onDone(false)
       }
     } catch (err: unknown) {
       const error = err as Error
-      emit('error', { text: error.message || String(err) })
-      onDone(false)
+      if (error.name === 'AbortError') {
+        emit('status', { text: 'Session stopped.' })
+        onDone(false)
+      } else {
+        emit('error', { text: error.message || String(err) })
+        onDone(false)
+      }
     }
   })()
 

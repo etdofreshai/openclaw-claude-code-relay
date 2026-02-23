@@ -46,8 +46,10 @@ export function createSession(task: string, workdir: string): AgentSession {
         sendRelayEvent(id, 'waiting_for_input', event.text || 'Agent needs input', session.events)
       } else if (event.type === 'error') {
         session.status = 'failed'
+        sendRelayEvent(id, 'error', event.text || 'Agent encountered an error', session.events)
       } else if (event.type === 'complete') {
         session.status = 'complete'
+        sendRelayEvent(id, 'complete', event.text || 'Task complete', session.events)
       }
 
       listener?.(id, event)

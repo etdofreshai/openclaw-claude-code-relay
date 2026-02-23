@@ -49,10 +49,24 @@ export async function sendRelayEvent(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        message: `🤖 **Agent needs input** (session: ${sessionId.slice(0, 8)})\n\n${message}\n\n_Reply to continue the agent session._`,
+        message: buildRelayMessage(sessionId, eventType, message),
       }),
     })
   } catch (err) {
     console.error('[relay] Failed to send to OpenClaw:', err)
+  }
+}
+
+function buildRelayMessage(sessionId: string, eventType: string, message: string): string {
+  const tag = sessionId.slice(0, 8)
+  switch (eventType) {
+    case 'waiting_for_input':
+      return `🤖 **Agent needs input** (session: ${tag})\n\n${message}\n\n_Reply to continue the agent session._`
+    case 'complete':
+      return `✅ **Agent completed** (session: ${tag})\n\n${message}`
+    case 'error':
+      return `❌ **Agent error** (session: ${tag})\n\n${message}`
+    default:
+      return `🤖 **Agent update** (session: ${tag})\n\n${message}`
   }
 }
